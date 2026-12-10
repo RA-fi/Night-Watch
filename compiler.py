@@ -13,7 +13,9 @@ from constants import (
     DECISIONS,
     EVENT_FIELDS,
     EVENT_FIELD_DESCRIPTIONS,
+    EVENT_KEYWORDS,
     EVENT_TYPE_MEANINGS,
+    FACT_KEYWORDS,
     FEATURES,
     OPERATORS,
     REASONS,
@@ -151,6 +153,14 @@ def _validate_condition(condition: Any, depth: int) -> None:
     leaf = condition["fact"]
     if not isinstance(leaf, str) or not leaf:
         raise ValueError("fact must be a non-empty string")
+    if (
+        leaf not in EVENT_KEYWORDS
+        and leaf not in FACT_KEYWORDS
+        and not (
+            leaf.startswith("unknown.") and len(leaf) > len("unknown.")
+        )
+    ):
+        raise ValueError("unsupported fact: {}".format(leaf))
     if "op" not in condition:
         raise ValueError("leaf condition must contain op")
     operator = condition["op"]
@@ -212,13 +222,13 @@ class RuleCompiler:
         self,
         api_key: Optional[str] = None,
         model: Optional[str] = None,
-        timeout_seconds: float = 5.5,
+        timeout_seconds: float = 6.5,
         transport: Optional[httpx.AsyncBaseTransport] = None,
     ) -> None:
         self.api_key = api_key if api_key is not None else os.getenv(
             "GEMINI_API_KEY"
         )
-        self.model = model or "gemini-3.5-flash-lite"
+        self.model = model or "gemini-2.5-flash"
         self.timeout_seconds = timeout_seconds
         self.transport = transport
         self._cache: Dict[str, Dict[str, Any]] = {}
@@ -262,13 +272,20 @@ class RuleCompiler:
             if task is None:
                 task = asyncio.create_task(self._compile_uncached(text))
                 self._pending[text] = task
-        try:
-            return await task
-        finally:
-            if task.done():
-                async with self._cache_lock:
-                    if self._pending.get(text) is task:
-                        self._pending.pop(text, None)
+                task.add_done_callback(
+                    lambda completed: self._compile_finished(text, completed)
+                )
+        return await asyncio.shield(task)
+
+    def _compile_finished(self, text: str, task: asyncio.Task) -> None:
+        if not task.cancelled():
+            task.exception()
+        asyncio.create_task(self._remove_pending(text, task))
+
+    async def _remove_pending(self, text: str, task: asyncio.Task) -> None:
+        async with self._cache_lock:
+            if self._pending.get(text) is task:
+                self._pending.pop(text, None)
 
     async def _compile_uncached(self, text: str) -> Dict[str, Any]:
         if not self.api_key:
@@ -302,10 +319,6 @@ class RuleCompiler:
     async def _generate(
         self, text: str, feedback: Optional[str], deadline: float
     ) -> Any:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            logger.error("Gemini request failed: compilation deadline expired")
-            raise CompilationError("rule compilation timed out")
         contents = "Spoken rule:\n{}".format(text)
         if feedback is not None:
             contents += "\nValidation error to fix exactly: {}".format(feedback)
@@ -321,37 +334,69 @@ class RuleCompiler:
             "https://generativelanguage.googleapis.com/v1beta/models/"
             "{}:generateContent".format(self.model)
         )
-        timeout = httpx.Timeout(remaining)
-        try:
-            async with httpx.AsyncClient(
-                timeout=timeout, transport=self.transport
-            ) as client:
-                response = await client.post(
-                    url,
-                    headers={"x-goog-api-key": self.api_key},
-                    json=body,
-                )
-                try:
-                    response.raise_for_status()
-                except httpx.HTTPStatusError as exc:
-                    error_message = _gemini_error_message(response)
-                    logger.exception(
-                        "Gemini request failed: HTTP %s: %s",
-                        response.status_code,
-                        error_message,
+        retry_delays = (0.4, 1.0)
+        retryable_statuses = {429, 500, 503}
+        for attempt in range(len(retry_delays) + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.error("Gemini request failed: compilation deadline expired")
+                raise CompilationError("rule compilation timed out")
+            try:
+                timeout = httpx.Timeout(remaining)
+                async with httpx.AsyncClient(
+                    timeout=timeout, transport=self.transport
+                ) as client:
+                    response = await asyncio.wait_for(
+                        client.post(
+                            url,
+                            headers={"x-goog-api-key": self.api_key},
+                            json=body,
+                        ),
+                        timeout=remaining,
                     )
-                    raise CompilationError(
-                        "Gemini request failed: HTTP {}: {}".format(
-                            response.status_code, error_message
-                        )
-                    ) from exc
-                result = response.json()
-        except httpx.HTTPError as exc:
-            logger.exception("Gemini request failed: %s", exc)
-            raise CompilationError("Gemini request failed") from exc
-        except json.JSONDecodeError as exc:
-            logger.exception("Gemini returned invalid JSON: %s", exc)
-            raise CompilationError("Gemini returned invalid JSON") from exc
+                    response.raise_for_status()
+                    result = response.json()
+                break
+            except httpx.HTTPStatusError as exc:
+                error_message = _gemini_error_message(exc.response)
+                delay = (
+                    retry_delays[attempt]
+                    if attempt < len(retry_delays)
+                    else None
+                )
+                remaining = deadline - time.monotonic()
+                if (
+                    exc.response.status_code in retryable_statuses
+                    and delay is not None
+                    and remaining > delay
+                ):
+                    logger.exception(
+                        "Gemini request failed: HTTP %s: %s; retrying in %.1fs",
+                        exc.response.status_code,
+                        error_message,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                logger.exception(
+                    "Gemini request failed: HTTP %s: %s",
+                    exc.response.status_code,
+                    error_message,
+                )
+                raise CompilationError(
+                    "Gemini request failed: HTTP {}: {}".format(
+                        exc.response.status_code, error_message
+                    )
+                ) from exc
+            except asyncio.TimeoutError as exc:
+                logger.exception("Gemini request exceeded compilation deadline")
+                raise CompilationError("rule compilation timed out") from exc
+            except httpx.HTTPError as exc:
+                logger.exception("Gemini request failed: %s", exc)
+                raise CompilationError("Gemini request failed") from exc
+            except json.JSONDecodeError as exc:
+                logger.exception("Gemini returned invalid JSON: %s", exc)
+                raise CompilationError("Gemini returned invalid JSON") from exc
 
         try:
             text_result = result["candidates"][0]["content"]["parts"][0]["text"]
