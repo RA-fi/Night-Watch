@@ -16,7 +16,8 @@ cp .env.example .env
 ```
 
 Add your `GEMINI_API_KEY` to `.env`. The compiler uses
-`gemini-2.5-flash`. Keep `.env` private and never commit credentials.
+`GEMINI_MODEL` when set and otherwise defaults to `gemini-3.5-flash-lite`.
+Keep `.env` private and never commit credentials.
 
 Run the API locally:
 

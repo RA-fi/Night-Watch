@@ -228,7 +228,9 @@ class RuleCompiler:
         self.api_key = api_key if api_key is not None else os.getenv(
             "GEMINI_API_KEY"
         )
-        self.model = model or "gemini-2.5-flash"
+        self.model = model or os.getenv(
+            "GEMINI_MODEL", "gemini-3.5-flash-lite"
+        )
         self.timeout_seconds = timeout_seconds
         self.transport = transport
         self._cache: Dict[str, Dict[str, Any]] = {}
