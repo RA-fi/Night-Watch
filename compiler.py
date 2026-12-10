@@ -1,6 +1,8 @@
 import asyncio
 import json
+import logging
 import os
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,6 +22,9 @@ from constants import (
 
 class CompilationError(RuntimeError):
     pass
+
+
+logger = logging.getLogger(__name__)
 
 
 def _keyword_table() -> str:
@@ -213,9 +218,7 @@ class RuleCompiler:
         self.api_key = api_key if api_key is not None else os.getenv(
             "GEMINI_API_KEY"
         )
-        self.model = model or os.getenv(
-            "GEMINI_MODEL", "gemini-2.5-flash"
-        )
+        self.model = model or "gemini-2.5-flash"
         self.timeout_seconds = timeout_seconds
         self.transport = transport
         self._cache: Dict[str, Dict[str, Any]] = {}
@@ -269,6 +272,9 @@ class RuleCompiler:
 
     async def _compile_uncached(self, text: str) -> Dict[str, Any]:
         if not self.api_key:
+            logger.error(
+                "Rule compilation failed: GEMINI_API_KEY is not configured"
+            )
             raise CompilationError("GEMINI_API_KEY is not configured")
         deadline = time.monotonic() + self.timeout_seconds
         feedback = None
@@ -277,6 +283,11 @@ class RuleCompiler:
                 response = await self._generate(text, feedback, deadline)
                 compiled = validate_compiled_ast(response)
             except ValueError as exc:
+                logger.exception(
+                    "Compiled rule AST validation failed on attempt %s: %s",
+                    attempt + 1,
+                    exc,
+                )
                 feedback = str(exc)
                 if attempt == 1:
                     raise CompilationError(
@@ -293,6 +304,7 @@ class RuleCompiler:
     ) -> Any:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            logger.error("Gemini request failed: compilation deadline expired")
             raise CompilationError("rule compilation timed out")
         contents = "Spoken rule:\n{}".format(text)
         if feedback is not None:
@@ -315,18 +327,55 @@ class RuleCompiler:
                 timeout=timeout, transport=self.transport
             ) as client:
                 response = await client.post(
-                    url, params={"key": self.api_key}, json=body
+                    url,
+                    headers={"x-goog-api-key": self.api_key},
+                    json=body,
                 )
-                response.raise_for_status()
+                try:
+                    response.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    error_message = _gemini_error_message(response)
+                    logger.exception(
+                        "Gemini request failed: HTTP %s: %s",
+                        response.status_code,
+                        error_message,
+                    )
+                    raise CompilationError(
+                        "Gemini request failed: HTTP {}: {}".format(
+                            response.status_code, error_message
+                        )
+                    ) from exc
                 result = response.json()
         except httpx.HTTPError as exc:
+            logger.exception("Gemini request failed: %s", exc)
             raise CompilationError("Gemini request failed") from exc
         except json.JSONDecodeError as exc:
+            logger.exception("Gemini returned invalid JSON: %s", exc)
             raise CompilationError("Gemini returned invalid JSON") from exc
 
         try:
             text_result = result["candidates"][0]["content"]["parts"][0]["text"]
+            fenced = re.fullmatch(
+                r"```(?:json)?[ \t]*\r?\n?(.*?)\r?\n?```",
+                text_result.strip(),
+                flags=re.IGNORECASE | re.DOTALL,
+            )
+            if fenced is not None:
+                text_result = fenced.group(1)
             parsed = json.loads(text_result)
         except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+            logger.exception("Gemini response did not contain a valid rule AST")
             raise CompilationError("Gemini response has no valid rule AST") from exc
         return parsed
+
+
+def _gemini_error_message(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+    except json.JSONDecodeError:
+        return response.text
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict) and isinstance(error.get("message"), str):
+            return error["message"]
+    return response.text

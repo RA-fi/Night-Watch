@@ -15,7 +15,7 @@ python -m pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Add your `GEMINI_API_KEY` to `.env`; `GEMINI_MODEL` defaults to
+Add your `GEMINI_API_KEY` to `.env`. The compiler uses
 `gemini-2.5-flash`. Keep `.env` private and never commit credentials.
 
 Run the API locally:
